@@ -1,4 +1,4 @@
-name: ASTRA MT5 native compile only
+name: ASTRA MT5 native tester-locked build and probe
 on:
   push:
     branches:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   native-metaeditor:
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install official terminal and compile existing public sources
@@ -65,3 +65,78 @@ jobs:
             }
           }
           if ($failed -gt 0) { throw "$failed native compilations failed" }
+          # Test-only derivatives of existing public sources. No credentials, no live trading.
+          $locked = Join-Path $expert 'TesterOnly'
+          New-Item -ItemType Directory -Force -Path $locked | Out-Null
+          foreach ($src in $sources) {
+            $s = Get-Content $src.FullName -Raw
+            $initPattern = 'int\s+OnInit\(\)\s*\{'
+            $tickPattern = 'void\s+OnTick\(\)\s*\{'
+            if ([regex]::Matches($s,$initPattern).Count -ne 1 -or [regex]::Matches($s,$tickPattern).Count -ne 1) { throw 'Tester lock patch ambiguous' }
+            $s = [regex]::Replace($s,$initPattern, 'int OnInit(){ if(!MQLInfoInteger(MQL_TESTER)) return INIT_FAILED;')
+            $s = [regex]::Replace($s,$tickPattern, 'void OnTick(){ if(!MQLInfoInteger(MQL_TESTER)) return;')
+            $s = [regex]::Replace($s,'input double InpRiskPct\s*=\s*[0-9.]+;', 'input double InpRiskPct=0.25;')
+            $s = [regex]::Replace($s,'input double InpDailyEquityLossPct\s*=\s*[0-9.]+;', 'input double InpDailyEquityLossPct=1.0;')
+            $s = [regex]::Replace($s,'input int InpMaxPositions\s*=\s*\d+;', 'input int InpMaxPositions=1;')
+            $s = $s.Replace('if(!MQLInfoInteger(MQL_TESTER)) return INIT_FAILED;', 'if(!MQLInfoInteger(MQL_TESTER) || InpRiskPct<=0 || InpRiskPct>0.25 || InpDailyEquityLossPct>1.0 || InpDailyEquityLossPct<=0) return INIT_FAILED;')
+            if ($s -match 'input int InpMaxPositions') {
+              $s = $s.Replace('InpDailyEquityLossPct<=0) return INIT_FAILED;', 'InpDailyEquityLossPct<=0 || InpMaxPositions!=1) return INIT_FAILED;')
+            }
+            $dst = Join-Path $locked ($src.BaseName+'_TesterOnly.mq5')
+            [IO.File]::WriteAllText($dst,$s,[Text.UTF8Encoding]::new($false))
+            $cp = Start-Process -FilePath $editor -ArgumentList ('/portable /compile:"{0}" /log' -f $dst) -PassThru
+            if (-not $cp.WaitForExit(60000)) { Stop-Process -Id $cp.Id -Force; throw 'Locked compiler timeout' }
+            $bin = [IO.Path]::ChangeExtension($dst,'ex5')
+            $log = [IO.Path]::ChangeExtension($dst,'log')
+            if (-not (Test-Path $bin) -or -not (Test-Path $log)) { throw 'Locked compilation missing result' }
+            $raw = Get-Content $log -Raw
+            if ($raw -notmatch '(?im)Result:\s*0 errors?,\s*0 warnings?') { Write-Host $raw; throw 'Locked compilation failed' }
+            $name = [IO.Path]::GetFileName($bin)
+            $bytes = [IO.File]::ReadAllBytes($bin)
+            $b64 = [Convert]::ToBase64String($bytes)
+            Write-Host "LOCKED_EX5 $name SHA256=$((Get-FileHash $bin -Algorithm SHA256).Hash) BYTES=$($bytes.Length)"
+            for ($i=0; $i -lt $b64.Length; $i+=1000) {
+              $chunk = $b64.Substring($i,[Math]::Min(1000,$b64.Length-$i))
+              Write-Host "EX5_CHUNK $name $i $chunk"
+            }
+          }
+          # Native offline Strategy Tester probe with existing public Gold EA, no broker login.
+          # A successful compilation is not a successful historical test.
+          $reports = Join-Path $mt5 'ASTRA_Reports'
+          New-Item -ItemType Directory -Force -Path $reports | Out-Null
+          $ini = Join-Path $mt5 'astra_native_probe.ini'
+          $cfg = @'
+          [Experts]
+          Enabled=1
+          AllowLiveTrading=0
+          AllowDllImport=0
+          [Tester]
+          Expert=ASTRA\TesterOnly\AstraGoldICTSMC_TesterOnly
+          Symbol=XAUUSD
+          Period=H1
+          Deposit=100000
+          Currency=USD
+          Leverage=1:30
+          Model=4
+          Optimization=0
+          FromDate=2025.11.17
+          ToDate=2025.11.22
+          Report=ASTRA_Reports\gold_native_probe
+          ReplaceReport=1
+          ShutdownTerminal=1
+          Visual=0
+          '@
+          [IO.File]::WriteAllText($ini,$cfg,[Text.Encoding]::ASCII)
+          $test = Start-Process -FilePath $terminal -ArgumentList ('/portable /config:"{0}"' -f $ini) -PassThru
+          if (-not $test.WaitForExit(120000)) { Stop-Process -Id $test.Id -Force -ErrorAction SilentlyContinue }
+          $rep = Get-ChildItem $reports -File | Where-Object { $_.Extension -in '.htm','.html' } | Select-Object -First 1
+          if ($rep) {
+            $html = Get-Content $rep.FullName -Raw
+            Write-Host "NATIVE_REPORT_PRESENT SHA256=$((Get-FileHash $rep.FullName -Algorithm SHA256).Hash) BYTES=$($rep.Length)"
+            $text = [regex]::Replace($html,'<[^>]*>',' ')
+            $text = [regex]::Replace($text,'\s+',' ')
+            Write-Host ('REPORT_TEXT '+$text.Substring(0,[Math]::Min(12000,$text.Length)))
+          } else {
+            Write-Host 'NATIVE_REPORT_MISSING (no broker credentials provided)'
+          }
+          Get-ChildItem (Join-Path $mt5 'logs'),(Join-Path $mt5 'Tester\logs') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 3 | ForEach-Object { Get-Content $_.FullName -Tail 30 -ErrorAction SilentlyContinue }
